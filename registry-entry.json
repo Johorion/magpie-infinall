@@ -1,0 +1,26 @@
+{
+  "package": "magpie-infinall",
+  "name": "无限 Infinall",
+  "providers": [
+    "infinall"
+  ],
+  "summary": {
+    "en": "Paste one infinall-bridge key and Infinall's seven frontier models (Claude Opus 5.5 / Fable 5.2 / Sonnet 5.5 / GPT-6.2 Astra & Sol / GLM 5.3 / Kimi K3.1 Pro) become magpie models. The bridge handles the multipart → run_id → SSE translation, the rotating refresh_token cookie and a prompt-level tool-call shim.",
+    "zh": "粘贴一条 infinall-bridge 的 bridge_key，Infinall 的七个前沿模型（Claude Opus 5.5 / Fable 5.2 / Sonnet 5.5 / GPT-6.2 Astra & Sol / GLM 5.3 / Kimi K3.1 Pro）就变成 magpie 里的模型。multipart → run_id → SSE 的翻译、每次轮换的 refresh_token cookie、以及 prompt 级的工具调用都在桥里。"
+  },
+  "description": "magpie / OpenCode provider plugin for Infinall (app.infinall.ai) through a local infinall-bridge: one api key, seven frontier chat models, OpenAI-compatible upstream.",
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "opencode-auth",
+    "provider",
+    "infinall",
+    "bridge",
+    "claude",
+    "openai-compatible"
+  ],
+  "repo": "Johorion/magpie-infinall",
+  "homepage": "https://github.com/Johorion/magpie-infinall#readme"
+}
