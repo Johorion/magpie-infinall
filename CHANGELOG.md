@@ -1,5 +1,32 @@
-# 更新记录
+﻿# 更新记录
 
+## 0.1.1 — 2026-12-10
+
+### 「登录未完成：sign-in gave nothing to finish it with」的真正原因
+
+宿主二进制里的判定是：`if (typeof a?.callback !== "function") return { ok: false, error: "${provider}'s sign-in gave nothing to finish it with" }`。
+magpie 的 oauth 契约要求 `authorize()` 返回 **`{ url, method, callback }`**，`callback()` 里再交出
+`{ type: "success", access, refresh, expires, accountId, uid }`。旧版直接 `return 凭据对象`，没有 `callback` ——
+所以浏览器登录**从来没成功过**，此前卡片上的登录态都是手工写进 `plugin-auth.json` 的。
+
+- `authorize()` 改为返回 `{ url: LOGIN_URL, method: "auto", instructions, callback }`
+- `callback()` 里把「缓存命中 → 浏览器抓 cookie → 换 token」做完，返回 `{ ...oauthResult(...), type: "success" }`
+  （顺序要紧：`oauthResult()` 自带 `type:"oauth"`，必须先展开再把 `type:"success"` 盖上去）
+
+### 一次限流就把 refresh_token 扔了，之后永久 `REFRESH_TOKEN_REVOKED`
+
+`authorize()` 的 catch 原来无条件 `clearCachedToken()`，连 429 / 网络抖动 / CloudFront 403 也算。
+一次限流 = 可用的 token 被删 = 只能重登。新增 `isCredentialDead()`：只有 401 或
+`REFRESH_TOKEN_REVOKED` / `invalid_grant` 才清缓存，其余原样保留。
+
+### refresh_token 轮换缺单飞，并发两次整族失效
+
+`exchangeToken` 每次刷新都轮换。同一个 token 被并发换两次 → 第二次拿旧的打 → 服务端判 reuse →
+**整族 revoke**（日志里 09:13~14:15 每 30 分钟一条 `REFRESH_TOKEN_REVOKED` 就是这个）。
+新增 `exchangeOnce()`：同一 token 同时只换一次，成功后立即落盘 `~/.cache/magpie/infinall-login.json`。
+`auth.refresh` 钩子也改成 `exchangeOnce` + `writeCachedToken`（原来只把新 token 返回给宿主、不落盘，两边会漂移）。
+
+测试 428 全过。
 ## 0.1.0 — 2026-12-09
 
 **首个版本：把 Infinall 经本地桥接进 magpie**

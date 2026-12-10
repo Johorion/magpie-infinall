@@ -52,6 +52,28 @@ const ICON = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8x
 /** accessToken 缓存：key 是 refresh_token 本身（轮换后换 key）。可重建，不是账号状态。 */
 const tokenCache = new Map()
 
+/**
+ * 单飞：同一个 refresh_token 同时只换一次。
+ * refresh_token 每次刷新都轮换，并发两次 = 第二次拿旧 token 打 → 服务端判 reuse → 整族 REVOKED。
+ */
+const inflightExchanges = new Map()
+function exchangeOnce(refreshToken) {
+  const key = String(refreshToken)
+  const running = inflightExchanges.get(key)
+  if (running) return running
+  const pending = exchangeToken(key)
+    .then((r) => {
+      const next = r.rotatedRefresh || key
+      tokenCache.delete(key)
+      tokenCache.set(next, { access: r.access, expiresAt: r.expiresAt })
+      writeCachedToken(next, { access: r.access, expiresAt: r.expiresAt, source: "exchange" })
+      return r
+    })
+    .finally(() => inflightExchanges.delete(key))
+  inflightExchanges.set(key, pending)
+  return pending
+}
+
 /** 每个 refresh_token 一份心跳（避免 loader 每次调用都再起一个定时器）。 */
 const heartbeats = new Map()
 
@@ -116,8 +138,7 @@ async function ensureAccess(refreshToken, { ctx, auth, force = false } = {}) {
     }
   }
 
-  const r = await exchangeToken(refreshToken, { fetchImpl: fetch })
-  tokenCache.set(refreshToken, { access: r.access, expiresAt: r.expiresAt })
+  const r = await exchangeOnce(refreshToken)
 
   // ⚠ refresh_token 每次刷新都轮换，不写回就是丢账号
   if (r.rotatedRefresh) {
@@ -412,38 +433,58 @@ export const InfinallAuthPlugin = async (ctx = {}, _options) => {
           type: "oauth",
           label: "浏览器登录 Infinall",
           // 打开一个**全新的临时 profile** 的受控 Chromium，你登录完就自动把 refresh_token 读走
-          async authorize() {
-            // ① 上次可能已经抓到了、只是宿主 deadline 先到 —— 先试缓存，命中就秒过
-            const cached = readCachedToken()
-            if (cached) {
-              try {
-                const t = await exchangeToken(cached)
-                const rt = t.rotatedRefresh || cached
-                // 把 access 一起落盘：不然每次新宿主都还要再 refresh 一次（429 的根因）
-                writeCachedToken(rt, { access: t.access, expiresAt: t.expiresAt, source: "cache" })
-                return oauthResult(t, rt, "cache")
-              } catch {
-                clearCachedToken()
-              }
-            }
-
-            const browser = findBrowser() ?? browserCandidates()[0]
-            if (!browser?.path) {
-              throw new Error("没找到 Chromium 系浏览器（Chrome / Edge / Brave / Vivaldi 都行）")
-            }
-
-            // ② 固定 profile：这次没登完，下次打开还是登录态，不用重新输验证码
-            const got = await grabRefreshToken({
-              browser,
+          async authorize(inputs, { signal } = {}) {
+            // magpie 的 oauth 契约：authorize() 必须返回 { callback }。
+            // 宿主判 `typeof a.callback !== "function"` 就报
+            // "…'s sign-in gave nothing to finish it with"。
+            // 早先这里直接 return 凭据对象，所以浏览器登录永远「登录未完成」。
+            return {
               url: LOGIN_URL,
-              cookieName: COOKIE_NAME,
-              timeoutMs: 240_000,
-            })
-            // ③ 取到 cookie 的那一刻已经落盘了，这里只负责验一次
-            const t = await exchangeToken(got.refreshToken)
-            const rt = t.rotatedRefresh || got.refreshToken
-            writeCachedToken(rt, { access: t.access, expiresAt: t.expiresAt, browser: got.browser })
-            return oauthResult(t, rt, got.browser || "browser")
+              method: "auto", // 不需要用户回填 code，callback 自己把登录做完
+              instructions: "浏览器已打开 Infinall 登录页。登录完成后回到 magpie 点「继续」。",
+              callback: async (_code, { signal: cbSignal } = {}) => {
+                const sig = cbSignal ?? signal
+                try {
+                  // ① 已有缓存：先试，命中就秒过
+                  const cached = readCachedToken()
+                  if (cached) {
+                    try {
+                      const t = await exchangeOnce(cached)
+                      const rt = t.rotatedRefresh || cached
+                      writeCachedToken(rt, { access: t.access, expiresAt: t.expiresAt, source: "cache" })
+                      // 注意顺序：oauthResult() 自己带 type:"oauth"，必须让它先展开，
+                      // 再把 type:"success" 盖上去 —— 反过来会被 oauth 覆盖，宿主判非 success 直接丢。
+                      return { ...oauthResult(t, rt, "cache"), type: "success" }
+                    } catch (e) {
+                      // 只有凭据真死了才清；429 / 网络错误保留，否则一次限流就把好 token 扔掉
+                      if (!isCredentialDead(e)) throw e
+                      clearCachedToken()
+                    }
+                  }
+
+                  const browser = findBrowser() ?? browserCandidates()[0]
+                  if (!browser?.path) {
+                    throw new Error("没找到 Chromium 系浏览器（Chrome / Edge / Brave / Vivaldi 都行）")
+                  }
+
+                  // ② 固定 profile：这次没登完，下次打开还是登录态
+                  const got = await grabRefreshToken({
+                    browser,
+                    url: LOGIN_URL,
+                    cookieName: COOKIE_NAME,
+                    timeoutMs: 240_000,
+                    signal: sig,
+                  })
+                  // ③ 取到 cookie 那一刻已落盘，这里再验一次并轮换
+                  const t = await exchangeOnce(got.refreshToken)
+                  const rt = t.rotatedRefresh || got.refreshToken
+                  writeCachedToken(rt, { access: t.access, expiresAt: t.expiresAt, browser: got.browser })
+                  return { ...oauthResult(t, rt, got.browser || "browser"), type: "success" }
+                } catch (e) {
+                  return { type: "failed", error: String(e?.message ?? e) }
+                }
+              },
+            }
           },
         },
         {
@@ -563,10 +604,14 @@ export const InfinallAuthPlugin = async (ctx = {}, _options) => {
       async refresh(auth) {
         const rt = refreshTokenOf(accessOf(auth))
         if (!rt) return auth
-        const t = await exchangeToken(rt)
+        // 走单飞 + 落盘：宿主持有的那份与磁盘缓存必须同步，
+        // 否则下一次宿主拿旧 token 去打 → REFRESH_TOKEN_REVOKED（2026-12-10 线上就是这么坏的）
+        const t = await exchangeOnce(rt)
+        const next = t.rotatedRefresh || rt
+        writeCachedToken(next, { access: t.access, expiresAt: t.expiresAt, source: "refresh-hook" })
         return {
           ...auth,
-          access: credentialOf(t.rotatedRefresh || rt),
+          access: credentialOf(next),
           expires: t.expiresAt,
         }
       },
